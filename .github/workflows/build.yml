@@ -1,0 +1,355 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Create project
+        run: |
+          mkdir -p .
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "video300"
+          include ':app'
+          EOF
+          mkdir -p .
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          mkdir -p .
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.13.0' apply false }
+          EOF
+          mkdir -p app
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.example.video300'
+              compileSdk 36
+              defaultConfig {
+                  applicationId 'com.example.video300'
+                  minSdk 29
+                  targetSdk 36
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies {
+              implementation 'androidx.media3:media3-transformer:1.11.1'
+              implementation 'androidx.media3:media3-common:1.11.1'
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="300MB 압축기" android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/example/video300
+          cat > app/src/main/java/com/example/video300/MainActivity.java <<'EOF'
+          package com.example.video300;
+
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.media.MediaExtractor;
+          import android.media.MediaFormat;
+          import android.media.MediaMetadataRetriever;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.MediaStore;
+          import android.provider.OpenableColumns;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ProgressBar;
+          import android.widget.TextView;
+
+          import androidx.media3.common.MediaItem;
+          import androidx.media3.common.MimeTypes;
+          import androidx.media3.transformer.Composition;
+          import androidx.media3.transformer.DefaultEncoderFactory;
+          import androidx.media3.transformer.ExportException;
+          import androidx.media3.transformer.ExportResult;
+          import androidx.media3.transformer.ProgressHolder;
+          import androidx.media3.transformer.Transformer;
+          import androidx.media3.transformer.VideoEncoderSettings;
+
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+
+          public class MainActivity extends Activity {
+              private static final long LIMIT = 300_000_000L;
+              private static final int PICK = 1;
+
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private TextView status;
+              private ProgressBar bar;
+              private Button pick, cancel;
+
+              private Transformer transformer;
+              private Uri source;
+              private String sourceName;
+              private File temp;
+              private int bitrate, attempt;
+              private String mime;
+
+              private final Runnable poll = new Runnable() {
+                  @Override public void run() {
+                      if (transformer == null) return;
+                      ProgressHolder holder = new ProgressHolder();
+                      if (transformer.getProgress(holder) == Transformer.PROGRESS_STATE_AVAILABLE) {
+                          bar.setProgress(holder.progress);
+                      }
+                      main.postDelayed(this, 500);
+                  }
+              };
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setFitsSystemWindows(true);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 48, 48, 48);
+                  pick = new Button(this);
+                  pick.setText("영상 선택");
+                  cancel = new Button(this);
+                  cancel.setText("취소");
+                  cancel.setEnabled(false);
+                  bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                  status = new TextView(this);
+                  status.setTextSize(16);
+                  status.setText("압축 중에는 화면을 켠 채 앱을 열어 두세요.");
+                  box.addView(pick);
+                  box.addView(cancel);
+                  box.addView(bar);
+                  box.addView(status);
+                  root.addView(box);
+                  setContentView(root);
+
+                  pick.setOnClickListener(v -> {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType("video/*");
+                      startActivityForResult(i, PICK);
+                  });
+                  cancel.setOnClickListener(v -> {
+                      if (transformer != null) transformer.cancel();
+                      finishJob("취소했습니다.");
+                  });
+              }
+
+              @Override protected void onActivityResult(int request, int result, Intent data) {
+                  if (request != PICK || result != RESULT_OK || data == null || data.getData() == null) return;
+                  try {
+                      prepare(data.getData());
+                  } catch (Exception e) {
+                      finishJob("읽을 수 없는 영상입니다: " + e.getMessage());
+                  }
+              }
+
+              private void prepare(Uri uri) throws Exception {
+                  source = uri;
+                  sourceName = "video";
+                  long size = -1;
+                  try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+                      if (c != null && c.moveToFirst()) {
+                          int n = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                          int s = c.getColumnIndex(OpenableColumns.SIZE);
+                          if (n >= 0 && c.getString(n) != null) sourceName = c.getString(n);
+                          if (s >= 0 && !c.isNull(s)) size = c.getLong(s);
+                      }
+                  }
+                  if (size >= 0 && size <= LIMIT) {
+                      status.setText("이미 300MB 이하입니다.");
+                      return;
+                  }
+
+                  long durationMs;
+                  MediaMetadataRetriever r = new MediaMetadataRetriever();
+                  try {
+                      r.setDataSource(this, uri);
+                      durationMs = Long.parseLong(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION));
+                  } finally {
+                      r.release();
+                  }
+                  if (durationMs <= 0) throw new IllegalStateException("재생 시간을 알 수 없음");
+
+                  long audioBps = 0;
+                  MediaExtractor ex = new MediaExtractor();
+                  try {
+                      ex.setDataSource(this, uri, null);
+                      for (int i = 0; i < ex.getTrackCount(); i++) {
+                          MediaFormat f = ex.getTrackFormat(i);
+                          String m = f.getString(MediaFormat.KEY_MIME);
+                          if (m != null && m.startsWith("audio/")) {
+                              audioBps = f.containsKey(MediaFormat.KEY_BIT_RATE)
+                                      ? f.getInteger(MediaFormat.KEY_BIT_RATE) : 256_000;
+                              break;
+                          }
+                      }
+                  } finally {
+                      ex.release();
+                  }
+
+                  long video = (long) (LIMIT * 8 * 0.94 / (durationMs / 1000.0)) - audioBps;
+                  if (video < 100_000) {
+                      status.setText("영상이 너무 길어 300MB에 담을 수 없습니다.");
+                      return;
+                  }
+                  bitrate = (int) Math.min(video, 100_000_000L);
+                  attempt = 1;
+                  mime = MimeTypes.VIDEO_H265;
+                  temp = new File(getCacheDir(), "out.mp4");
+                  pick.setEnabled(false);
+                  cancel.setEnabled(true);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  export();
+              }
+
+              private void export() {
+                  temp.delete();
+                  bar.setProgress(0);
+                  status.setText("압축 중 (" + attempt + "회차, " + bitrate / 1000 + "kbps)\n" + sourceName);
+                  DefaultEncoderFactory encoders = new DefaultEncoderFactory.Builder(this)
+                          .setRequestedVideoEncoderSettings(
+                                  new VideoEncoderSettings.Builder().setBitrate(bitrate).build())
+                          .setEnableFallback(false) // 해상도가 몰래 낮아지지 않게 함
+                          .build();
+                  transformer = new Transformer.Builder(this)
+                          .setVideoMimeType(mime)
+                          .setAudioMimeType(MimeTypes.AUDIO_AAC)
+                          .setEncoderFactory(encoders)
+                          .addListener(new Transformer.Listener() {
+                              @Override public void onCompleted(Composition composition, ExportResult result) {
+                                  exported();
+                              }
+
+                              @Override public void onError(Composition composition, ExportResult result,
+                                                            ExportException e) {
+                                  transformer = null;
+                                  main.removeCallbacks(poll);
+                                  if (MimeTypes.VIDEO_H265.equals(mime)) {
+                                      mime = MimeTypes.VIDEO_H264;
+                                      main.post(MainActivity.this::export);
+                                  } else {
+                                      finishJob("실패: 이 폰에서 지원하지 않는 형식일 수 있습니다.\n"
+                                              + e.getErrorCodeName());
+                                  }
+                              }
+                          })
+                          .build();
+                  transformer.start(MediaItem.fromUri(source), temp.getAbsolutePath());
+                  main.post(poll);
+              }
+
+              private void exported() {
+                  transformer = null;
+                  main.removeCallbacks(poll);
+                  long size = temp.length();
+                  if (size > LIMIT) {
+                      if (attempt >= 3) {
+                          finishJob("3회 시도 후에도 300MB를 초과했습니다.");
+                          return;
+                      }
+                      attempt++;
+                      bitrate = (int) (bitrate * (double) LIMIT / size * 0.94);
+                      main.post(this::export);
+                      return;
+                  }
+                  cancel.setEnabled(false);
+                  status.setText("저장 중...");
+                  new Thread(() -> {
+                      String message;
+                      try {
+                          String name = save();
+                          message = "완료: Movies/300MB/" + name + " (" + size / 1_000_000 + "MB)";
+                      } catch (Exception e) {
+                          message = "저장 실패: " + e.getMessage();
+                      }
+                      String m = message;
+                      main.post(() -> finishJob(m));
+                  }).start();
+              }
+
+              private String save() throws Exception {
+                  int dot = sourceName.lastIndexOf('.');
+                  String name = (dot > 0 ? sourceName.substring(0, dot) : sourceName) + "_300mb.mp4";
+                  ContentValues values = new ContentValues();
+                  values.put(MediaStore.Video.Media.DISPLAY_NAME, name);
+                  values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+                  values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/300MB");
+                  values.put(MediaStore.Video.Media.IS_PENDING, 1);
+                  Uri target = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
+                  if (target == null) throw new IllegalStateException("파일을 만들 수 없음");
+                  try (InputStream in = new FileInputStream(temp);
+                       OutputStream out = getContentResolver().openOutputStream(target)) {
+                      byte[] buffer = new byte[1 << 20];
+                      int n;
+                      while ((n = in.read(buffer)) > 0) out.write(buffer, 0, n);
+                  } catch (Exception e) {
+                      getContentResolver().delete(target, null, null);
+                      throw e;
+                  }
+                  values.clear();
+                  values.put(MediaStore.Video.Media.IS_PENDING, 0);
+                  getContentResolver().update(target, values, null, null);
+                  return name;
+              }
+
+              private void finishJob(String message) {
+                  transformer = null;
+                  main.removeCallbacks(poll);
+                  if (temp != null) temp.delete();
+                  getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  pick.setEnabled(true);
+                  cancel.setEnabled(false);
+                  status.setText(message);
+              }
+
+              @Override protected void onDestroy() {
+                  if (transformer != null) {
+                      transformer.cancel();
+                      transformer = null;
+                  }
+                  super.onDestroy();
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video300-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
